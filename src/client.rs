@@ -23,7 +23,7 @@ impl Client {
     /// EndpointId works across NATs) plus mDNS lookup (resolve-only) for
     /// bunkers on the local network with no internet at all.
     pub async fn connect(secret: SecretKey, addr: impl Into<EndpointAddr>) -> Result<Self> {
-        let endpoint = Endpoint::builder(presets::N0)
+        let endpoint = crate::transport::endpoint_builder(presets::N0)
             .secret_key(secret)
             .address_lookup(MdnsAddressLookup::builder().advertise(false))
             .bind()
