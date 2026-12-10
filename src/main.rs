@@ -3,10 +3,10 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use iroh::endpoint::{BindOpts, presets};
 use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 
 use secret_bunker_iroh::apply;
@@ -21,6 +21,35 @@ use secret_bunker_iroh::store::{
 };
 use secret_bunker_iroh::{agebridge, crypto, keys, transport};
 use zeroize::Zeroize;
+
+#[derive(Args, Debug, Clone)]
+struct RelayArgs {
+    /// Custom relay URL(s), repeatable or comma-separated. When omitted,
+    /// n0's default public relays are used.
+    #[arg(long, env = transport::ENV_RELAY_URL, value_delimiter = ',')]
+    relay_url: Vec<RelayUrl>,
+    /// Bearer token for private relays (`access.shared_token`).
+    #[arg(long, env = transport::ENV_RELAY_ACCESS_TOKEN, hide_env_values = true)]
+    relay_token: Option<String>,
+    /// File holding the relay bearer token (trims trailing whitespace).
+    #[arg(
+        long,
+        env = transport::ENV_RELAY_ACCESS_TOKEN_FILE,
+        conflicts_with = "relay_token"
+    )]
+    relay_token_file: Option<PathBuf>,
+}
+
+impl RelayArgs {
+    fn into_relay_mode(self) -> Result<Option<RelayMode>> {
+        let token = match (self.relay_token, self.relay_token_file) {
+            (Some(t), _) => Some(t),
+            (None, Some(path)) => Some(transport::load_relay_token(&path)?),
+            (None, None) => None,
+        };
+        Ok(transport::relay_mode(&self.relay_url, token.as_deref()))
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -94,8 +123,10 @@ enum Cmd {
         #[arg(long)]
         replica_addr: Vec<SocketAddr>,
         /// Disable relays (direct connections only).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "relay_url")]
         no_relay: bool,
+        #[command(flatten)]
+        relay: RelayArgs,
         /// Do not advertise or resolve on the local network via mDNS.
         #[arg(long)]
         no_mdns: bool,
@@ -186,6 +217,8 @@ enum Cmd {
         /// discovery resolves the EndpointId.
         #[arg(long)]
         server_addr: Vec<SocketAddr>,
+        #[command(flatten)]
+        relay: RelayArgs,
         #[command(subcommand)]
         cmd: ClientCmd,
     },
@@ -385,13 +418,18 @@ fn resolve_operational_key(explicit: Option<PathBuf>) -> Result<age::x25519::Ide
 async fn bind_serve_endpoint(
     secret: iroh::SecretKey,
     no_relay: bool,
+    relay: Option<RelayMode>,
     no_mdns: bool,
     port: Option<u16>,
 ) -> Result<Endpoint> {
     let mut builder = if no_relay {
         transport::endpoint_builder(presets::N0DisableRelay)
     } else {
-        transport::endpoint_builder(presets::N0)
+        let b = transport::endpoint_builder(presets::N0);
+        match relay {
+            Some(mode) => b.relay_mode(mode),
+            None => b,
+        }
     }
     .secret_key(secret);
     if !no_mdns {
@@ -702,9 +740,11 @@ async fn main() -> Result<()> {
             replica_of,
             replica_addr,
             no_relay,
+            relay,
             no_mdns,
             port,
         } => {
+            let relay_mode = relay.into_relay_mode()?;
             if let Some(target) = replica_of {
                 anyhow::ensure!(
                     operational_key.is_none(),
@@ -720,10 +760,16 @@ async fn main() -> Result<()> {
                         let secret = secret.clone();
                         let db = db.clone();
                         let replica_addr = replica_addr.clone();
+                        let relay_mode = relay_mode.clone();
                         async move {
-                            let endpoint =
-                                bind_serve_endpoint(secret.clone(), no_relay, no_mdns, port)
-                                    .await?;
+                            let endpoint = bind_serve_endpoint(
+                                secret.clone(),
+                                no_relay,
+                                relay_mode,
+                                no_mdns,
+                                port,
+                            )
+                            .await?;
                             if generation == 1 {
                                 eprintln!("replica endpoint id: {}", endpoint.id());
                                 for addr in endpoint.bound_sockets() {
@@ -811,8 +857,11 @@ async fn main() -> Result<()> {
                 move |generation| {
                     let secret = secret.clone();
                     let bunker = bunker.clone();
+                    let relay_mode = relay_mode.clone();
                     async move {
-                        let endpoint = bind_serve_endpoint(secret, no_relay, no_mdns, port).await?;
+                        let endpoint =
+                            bind_serve_endpoint(secret, no_relay, relay_mode, no_mdns, port)
+                                .await?;
                         if generation == 1 {
                             eprintln!("bunker endpoint id: {}", endpoint.id());
                             for addr in endpoint.bound_sockets() {
@@ -988,6 +1037,7 @@ async fn main() -> Result<()> {
             key,
             server,
             server_addr,
+            relay,
             cmd,
         } => {
             let secret = keys::resolve_endpoint_key(key, KeyRole::Client)?;
@@ -997,7 +1047,8 @@ async fn main() -> Result<()> {
             } else {
                 EndpointAddr::from_parts(server_id, server_addr.into_iter().map(TransportAddr::Ip))
             };
-            let client = Client::connect(secret, addr).await?;
+            let relay_mode = relay.into_relay_mode()?;
+            let client = Client::connect_with_relay(secret, addr, relay_mode).await?;
             let quiet = matches!(&cmd, ClientCmd::Get { quiet: true, .. });
             let req = match &cmd {
                 ClientCmd::Get { group, name, .. } => Request::Get {

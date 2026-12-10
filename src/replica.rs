@@ -512,11 +512,12 @@ impl ReplicaBuilder {
                 (ep, false)
             }
             None => {
-                let with_mdns = crate::transport::endpoint_builder(presets::N0)
-                    .secret_key(secret.clone())
-                    .address_lookup(MdnsAddressLookup::builder().advertise(false))
-                    .bind()
-                    .await;
+                let with_mdns =
+                    crate::transport::apply_env_relay(crate::transport::endpoint_builder(presets::N0))?
+                        .secret_key(secret.clone())
+                        .address_lookup(MdnsAddressLookup::builder().advertise(false))
+                        .bind()
+                        .await;
                 // mDNS cannot be set up before the network is, for
                 // example early at boot. The mirror can be served without
                 // it, and the other lookups still find the bunker later.
@@ -524,11 +525,13 @@ impl ReplicaBuilder {
                     Ok(ep) => ep,
                     Err(err) => {
                         tracing::warn!(%err, "binding without mDNS lookup");
-                        crate::transport::endpoint_builder(presets::N0)
-                            .secret_key(secret)
-                            .bind()
-                            .await
-                            .context("binding replica endpoint")?
+                        crate::transport::apply_env_relay(crate::transport::endpoint_builder(
+                            presets::N0,
+                        ))?
+                        .secret_key(secret)
+                        .bind()
+                        .await
+                        .context("binding replica endpoint")?
                     }
                 };
                 (ep, true)

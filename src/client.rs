@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr, SecretKey};
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tokio::time::timeout;
 use zeroize::Zeroize;
@@ -21,14 +21,27 @@ pub struct Client {
 impl Client {
     /// Connect using the n0 preset (relays + DNS/pkarr lookup, so a bare
     /// EndpointId works across NATs) plus mDNS lookup (resolve-only) for
-    /// bunkers on the local network with no internet at all.
+    /// bunkers on the local network with no internet at all. Honors
+    /// `IROH_RELAY_URL` / `IROH_RELAY_ACCESS_TOKEN` when set.
     pub async fn connect(secret: SecretKey, addr: impl Into<EndpointAddr>) -> Result<Self> {
-        let endpoint = crate::transport::endpoint_builder(presets::N0)
+        let relay = crate::transport::relay_mode_from_env()?;
+        Self::connect_with_relay(secret, addr, relay).await
+    }
+
+    /// Connect with an explicit optional [`RelayMode`] override (`None` keeps
+    /// n0's default public relays).
+    pub async fn connect_with_relay(
+        secret: SecretKey,
+        addr: impl Into<EndpointAddr>,
+        relay: Option<RelayMode>,
+    ) -> Result<Self> {
+        let mut builder = crate::transport::endpoint_builder(presets::N0)
             .secret_key(secret)
-            .address_lookup(MdnsAddressLookup::builder().advertise(false))
-            .bind()
-            .await
-            .context("binding client endpoint")?;
+            .address_lookup(MdnsAddressLookup::builder().advertise(false));
+        if let Some(mode) = relay {
+            builder = builder.relay_mode(mode);
+        }
+        let endpoint = builder.bind().await.context("binding client endpoint")?;
         Self::with_endpoint(endpoint, addr).await
     }
 
